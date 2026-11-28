@@ -355,7 +355,7 @@ class MainActivity : Activity() {
 
     private fun refreshHeader() {
         val logged = accounts.count { store.loadToken(it.id) != null }
-        tvHeaderMeta.text = "${accounts.size} 个账号模块 · $logged 个已登录 · v2.5.1"
+        tvHeaderMeta.text = "${accounts.size} 个账号模块 · $logged 个已登录 · v2.5.2"
         tvBadge.text = if (logged > 0) "服务正常" else "尚未登录"
         tvBadge.setTextColor(if (logged > 0) cGreen else cOff)
         tvBadge.background = rounded(if (logged > 0) cGreenBg else cWarnBg, 12)
