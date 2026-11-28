@@ -1,0 +1,7 @@
+# 复制本文件为 signing.properties 并填入本机签名信息。
+# signing.properties 与 *.keystore 已加入 .gitignore，禁止提交到仓库。
+# keystore.file 路径相对项目根目录（本文件所在目录）。
+keystore.file=app/release.keystore
+store.password=REPLACE_WITH_YOUR_STORE_PASSWORD
+key.alias=REPLACE_WITH_YOUR_KEY_ALIAS
+key.password=REPLACE_WITH_YOUR_KEY_PASSWORD

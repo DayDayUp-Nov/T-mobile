@@ -1,0 +1,60 @@
+plugins {
+    id 'com.android.application'
+    id 'org.jetbrains.kotlin.android'
+}
+
+// 签名凭据只从本地 signing.properties 读取，该文件不入库。
+// 复制 signing.properties.example 为 signing.properties 并填自己的值即可本地签名。
+def signingProps = new Properties()
+def signingPropsFile = rootProject.file('signing.properties')
+if (signingPropsFile.exists()) {
+    signingPropsFile.withInputStream { signingProps.load(it) }
+}
+def keystoreRelPath = signingProps.getProperty('keystore.file')
+def hasSigning = keystoreRelPath != null && rootProject.file(keystoreRelPath).exists()
+
+android {
+    namespace 'com.example.wbaccount'
+    compileSdk 34
+
+    defaultConfig {
+        applicationId 'com.example.wbaccount'
+        minSdk 24
+        targetSdk 34
+        versionCode 11
+        versionName '2.5.1'
+    }
+
+    signingConfigs {
+        if (hasSigning) {
+            release {
+                storeFile rootProject.file(keystoreRelPath)
+                storePassword signingProps.getProperty('store.password', '')
+                keyAlias signingProps.getProperty('key.alias', '')
+                keyPassword signingProps.getProperty('key.password', '')
+            }
+        }
+    }
+
+    buildTypes {
+        release {
+            if (hasSigning) signingConfig signingConfigs.release
+            minifyEnabled false
+            proguardFiles getDefaultProguardFile('proguard-android-optimize.txt'), 'proguard-rules.pro'
+        }
+    }
+
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_17
+        targetCompatibility JavaVersion.VERSION_17
+    }
+
+    kotlinOptions {
+        jvmTarget = '17'
+    }
+}
+
+dependencies {
+    implementation 'org.jetbrains.kotlin:kotlin-stdlib:1.9.24'
+    implementation 'com.google.zxing:core:3.5.3'
+}
