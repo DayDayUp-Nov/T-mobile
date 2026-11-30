@@ -355,7 +355,7 @@ class MainActivity : Activity() {
 
     private fun refreshHeader() {
         val logged = accounts.count { store.loadToken(it.id) != null }
-        tvHeaderMeta.text = "${accounts.size} 个账号模块 · $logged 个已登录 · v2.5.2"
+        tvHeaderMeta.text = "${accounts.size} 个账号模块 · $logged 个已登录 · v2.5.3"
         tvBadge.text = if (logged > 0) "服务正常" else "尚未登录"
         tvBadge.setTextColor(if (logged > 0) cGreen else cOff)
         tvBadge.background = rounded(if (logged > 0) cGreenBg else cWarnBg, 12)
@@ -559,7 +559,19 @@ class MainActivity : Activity() {
         actions.addView(checkinBtn)
         actions.addView(smallButton("今日获得") { selectThen(account) { showEarnDialog(account) } })
         actions.addView(smallButton("领奖") { selectThen(account) { runClaim(account) } })
-        actions.addView(smallButton("派遣") { selectThen(account) { runDepart(account) } })
+        // 今日已派遣：/travel/records 按 travel_date==今天 计数，>0 即灰化，避免重复派遣触发服务端 403
+        val dispatchedToday = live.travelRecordsToday > 0
+        val departEnabled = token != null && !dispatchedToday
+        actions.addView(Button(this).apply {
+            text = if (dispatchedToday) "已派遣" else "派遣"
+            isAllCaps = false
+            isEnabled = departEnabled
+            textSize = 11f
+            setTextColor(if (departEnabled) cText else cSub)
+            background = rounded(if (departEnabled) cChip else cLine, 8)
+            layoutParams = LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f).apply { leftMargin = dp(3) }
+            setOnClickListener { selectThen(account) { runDepart(account) } }
+        })
         card.addView(actions)
 
         return card
