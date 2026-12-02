@@ -21,8 +21,13 @@ android {
         applicationId 'com.example.wbaccount'
         minSdk 24
         targetSdk 34
-        versionCode 13
-        versionName '2.5.3'
+        versionCode 32
+        versionName '2.8.3'
+    }
+
+    // 界面版本号从 BuildConfig 读，避免手改字符串漏改（曾出现装 v2.7.6 却显示 v2.7.1）
+    buildFeatures {
+        buildConfig true
     }
 
     signingConfigs {

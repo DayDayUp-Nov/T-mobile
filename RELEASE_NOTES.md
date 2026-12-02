@@ -1,20 +1,26 @@
-# WB 账号管家 v2.5.3
+# T-Mobile（WB 账号管家）v2.8.3
 
-发布日期：2026-11-30 · versionCode 13
+发布日期：2026-12-02 · versionCode 32
+
+本次发布把 v2.5.4 ~ v2.8.3 的本地改动一次性合并推送。上一版公开 Release 为 v2.5.3（versionCode 13，2026-11-30）。
 
 ## 本次更新
 
-- **派遣按钮灰化**：检测到今日已派遣时，按钮显示「已派遣」并变为不可点击，避免重复派遣触发服务端 403。判断依据为 `/travel/records` 按 `travel_date==今天` 统计的出行次数。
+- **WorkBuddy 页面内登录**：解决「桌面端 / 另一端未登录时无法登录并获取账户信息」。新增 App 内 WebView 打开官方登录页 `www.workbuddy.cn/login?platform=workbuddy&state=...`，用户用手机号 / 邮箱 / 微信 / QQ 自行登录；凭据仍由官方 state 端点轮询取得，不从页面提取 Cookie。原扫码流程完整保留。
+- **豆包签到直连打通**：`POST /alice/ug/campaign/landing/checkin` 按自然天幂等，刷新状态即完成补签。此前 v2.7.x 判断「需官方 SDK 风控字段」是错误归因，实测 710010702 的唯一触发条件是 URL 未挂客户端安装标识 query。
+- **豆包卡片统计项**：去掉「今日额度」，改为「今日获得」（签到接口 `reward_amount`）与「今日消耗」（`POST /alice/commerce/usage/timeline/` 按自然日汇总）。
+- **豆包 / 电信独立登录**：豆包用官网会话 Cookie，电信用官网 X-Token；凭据本机加密存储，三套账号体系互不共享。
+- **电信 TeleAgent 签到**：状态接口改为 v3 `checkDayTask` 优先、v2 兜底；新增「今日已领」「今日消耗」与官网福利社入口。
+- **界面版本号**：改读 `BuildConfig.VERSION_NAME`，不再硬编码。
+- **取数失败口径**：任一接口失败一律显示「—」，不伪造数据、不推算补值。
 
 ## 安装
 
-下载 `WB-Account-Manager-v2.5.3.apk`，在 Android 7.0 及以上设备安装，允许「安装未知来源应用」。建议卸载旧版后安装，避免桌面图标缓存问题。
+下载 `T-Mobile-v2.8.3.apk`，在 Android 7.0（API 24）及以上设备安装，允许「安装未知来源应用」。签名与旧版一致，可覆盖安装，账号数据不丢。
 
 签名证书 SHA-256：
 
-```
-febb53c19b74e4998c88c7d47ac6a9f6ad6e08773070c67aec731790fca86c1c
-```
+    febb53c19b74e4998c88c7d47ac6a9f6ad6e08773070c67aec731790fca86c1c
 
 ## 提醒
 

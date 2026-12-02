@@ -85,12 +85,59 @@ class SecureStore(context: Context) {
 
     fun getActiveAccount(): String? = prefs.getString(KEY_ACTIVE_ACCOUNT, "")?.takeIf { it.isNotBlank() }
 
+    // ---------- 豆包账号（独立凭据：doubao.com 会话 Cookie，与 WorkBuddy token 完全分开） ----------
+
+    fun loadDoubao(): MutableList<DoubaoAccount> {
+        val cipherText = prefs.getString(KEY_DOUBAO_ACCOUNTS, null) ?: return mutableListOf()
+        return try {
+            val arr = JSONArray(decrypt(cipherText))
+            (0 until arr.length()).map { DoubaoAccount.fromJson(arr.getJSONObject(it)) }.toMutableList()
+        } catch (e: Exception) {
+            mutableListOf()
+        }
+    }
+
+    fun saveDoubao(accounts: List<DoubaoAccount>) {
+        val arr = JSONArray()
+        accounts.forEach { arr.put(it.toJson()) }
+        putEncrypted(KEY_DOUBAO_ACCOUNTS, arr.toString())
+    }
+
+    fun deleteDoubao(accountId: String) {
+        val rest = loadDoubao().filterNot { it.id == accountId }
+        saveDoubao(rest)
+    }
+
+    // ---------- TeleAgent 账号（独立凭据：X-Token，电信账号体系） ----------
+
+    fun loadTeleagent(): MutableList<TeleagentAccount> {
+        val cipherText = prefs.getString(KEY_TELEAGENT_ACCOUNTS, null) ?: return mutableListOf()
+        return try {
+            val arr = JSONArray(decrypt(cipherText))
+            (0 until arr.length()).map { TeleagentAccount.fromJson(arr.getJSONObject(it)) }.toMutableList()
+        } catch (e: Exception) {
+            mutableListOf()
+        }
+    }
+
+    fun saveTeleagent(accounts: List<TeleagentAccount>) {
+        val arr = JSONArray()
+        accounts.forEach { arr.put(it.toJson()) }
+        putEncrypted(KEY_TELEAGENT_ACCOUNTS, arr.toString())
+    }
+
+    fun deleteTeleagent(accountId: String) {
+        saveTeleagent(loadTeleagent().filterNot { it.id == accountId })
+    }
+
     fun exportBackup(): String {
         val root = JSONObject().apply {
             put(KEY_ACCOUNTS, prefs.getString(KEY_ACCOUNTS, "") ?: "")
             put(KEY_CONFIG, prefs.getString(KEY_CONFIG, "") ?: "")
             put(KEY_ACTIVE_ACCOUNT, prefs.getString(KEY_ACTIVE_ACCOUNT, "") ?: "")
             put(KEY_PENDING_STATE, prefs.getString(KEY_PENDING_STATE, "") ?: "")
+            put(KEY_DOUBAO_ACCOUNTS, prefs.getString(KEY_DOUBAO_ACCOUNTS, "") ?: "")
+            put(KEY_TELEAGENT_ACCOUNTS, prefs.getString(KEY_TELEAGENT_ACCOUNTS, "") ?: "")
         }
         val tokens = JSONObject()
         prefs.all.forEach { (key, value) ->
@@ -108,10 +155,14 @@ class SecureStore(context: Context) {
         val configCipher = root.optString(KEY_CONFIG, "")
         val activeAccount = root.optString(KEY_ACTIVE_ACCOUNT, "")
         val pendingState = root.optString(KEY_PENDING_STATE, "")
+        val doubaoCipher = root.optString(KEY_DOUBAO_ACCOUNTS, "")
+        val teleagentCipher = root.optString(KEY_TELEAGENT_ACCOUNTS, "")
 
         if (accountsCipher.isNotBlank()) decrypt(accountsCipher)
         if (configCipher.isNotBlank()) decrypt(configCipher)
         if (pendingState.isNotBlank()) decrypt(pendingState)
+        if (doubaoCipher.isNotBlank()) decrypt(doubaoCipher)
+        if (teleagentCipher.isNotBlank()) decrypt(teleagentCipher)
 
         val tokenCiphers = mutableMapOf<String, String>()
         val tokens = root.optJSONObject("tokens") ?: JSONObject()
@@ -130,6 +181,8 @@ class SecureStore(context: Context) {
         if (configCipher.isNotBlank()) editor.putString(KEY_CONFIG, configCipher)
         if (activeAccount.isNotBlank()) editor.putString(KEY_ACTIVE_ACCOUNT, activeAccount)
         if (pendingState.isNotBlank()) editor.putString(KEY_PENDING_STATE, pendingState)
+        if (doubaoCipher.isNotBlank()) editor.putString(KEY_DOUBAO_ACCOUNTS, doubaoCipher)
+        if (teleagentCipher.isNotBlank()) editor.putString(KEY_TELEAGENT_ACCOUNTS, teleagentCipher)
         tokenCiphers.forEach { (accountId, cipher) -> editor.putString(KEY_TOKEN_PREFIX + accountId, cipher) }
         editor.apply()
     }
@@ -194,6 +247,8 @@ class SecureStore(context: Context) {
         const val KEY_TOKEN_PREFIX = "token_"
         const val KEY_PENDING_STATE = "oauth_pending_state"
         const val KEY_ACTIVE_ACCOUNT = "active_account"
+        const val KEY_DOUBAO_ACCOUNTS = "doubao_accounts_v1"
+        const val KEY_TELEAGENT_ACCOUNTS = "teleagent_accounts_v1"
         const val KEY_ALIAS = "wb_account_aes_key"
     }
 }

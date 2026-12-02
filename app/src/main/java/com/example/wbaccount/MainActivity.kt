@@ -38,6 +38,7 @@ import java.text.SimpleDateFormat
 import java.util.Calendar
 import java.util.Date
 import java.util.Locale
+import java.util.UUID
 import java.util.concurrent.TimeUnit
 import kotlin.random.Random
 
@@ -58,7 +59,17 @@ class MainActivity : Activity() {
     private var accounts: MutableList<AccountProfile> = mutableListOf()
     private var selectedId: String? = null
     private var pendingState: String = ""
+    /** 扫码弹窗引用：页面内登录成功后需要把它一起关掉，避免两个登录流程并存。 */
+    private var scanLoginDialog: Dialog? = null
     private val states = java.util.concurrent.ConcurrentHashMap<String, LiveState>()
+    private val doubaoStates = java.util.concurrent.ConcurrentHashMap<String, DoubaoClient.DoubaoState>()
+    private var doubaoAccounts: MutableList<DoubaoAccount> = mutableListOf()
+    private lateinit var doubaoContainer: LinearLayout
+    private val teleagentStates = java.util.concurrent.ConcurrentHashMap<String, TeleagentClient.TeleagentState>()
+    private var teleagentAccounts: MutableList<TeleagentAccount> = mutableListOf()
+    private lateinit var teleagentContainer: LinearLayout
+    /** 正在打开福利社签到页的 TeleAgent 账号 id：返回时用它把结果写回对应卡片。 */
+    private var teleagentWelfareTargetId: String? = null
     private val logs = mutableListOf<String>()
     private val logLock = Any()
 
@@ -77,6 +88,8 @@ class MainActivity : Activity() {
         installCrashHandler()
         store = SecureStore(this)
         accounts = store.load()
+        doubaoAccounts = store.loadDoubao()
+        teleagentAccounts = store.loadTeleagent()
         val active = store.getActiveAccount()
         selectedId = active?.takeIf { id -> accounts.any { it.id == id } } ?: accounts.firstOrNull()?.id
         setContentView(buildUi())
@@ -149,13 +162,24 @@ class MainActivity : Activity() {
             setPadding(dp(16), dp(14), dp(16), dp(12))
             layoutParams = LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { bottomMargin = dp(8) }
         }
-        val line = flatRow()
+        val line = flatRow().apply { gravity = Gravity.CENTER_VERTICAL }
         line.addView(TextView(this).apply {
-            text = "WorkBuddy 账号管家"
+            text = "T-Mobile"
             textSize = 19f
             typeface = Typeface.DEFAULT_BOLD
             setTextColor(cText)
             layoutParams = LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f)
+        })
+        // 刷新按钮放在最上面，紧跟主标题之后：强制刷新全部已登录账号
+        line.addView(TextView(this).apply {
+            text = "刷新"
+            textSize = 11f
+            setTextColor(cBlue)
+            background = rounded(cChip, 10)
+            setPadding(dp(11), dp(5), dp(11), dp(5))
+            gravity = Gravity.CENTER
+            layoutParams = LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply { rightMargin = dp(8) }
+            setOnClickListener { manualRefresh() }
         })
         tvBadge = TextView(this).apply {
             text = "检查中…"
@@ -175,6 +199,15 @@ class MainActivity : Activity() {
         return box
     }
 
+    /** 顶部刷新：强制并发刷新所有已登录账号（WorkBuddy + 豆包 + TeleAgent），不受节流影响。 */
+    private fun manualRefresh() {
+        refreshAll()
+        toast("正在刷新全部账号数据…")
+        refreshStatesAsync(force = true)
+        refreshDoubaoAsync(force = true)
+        refreshTeleagentAsync(force = true)
+    }
+
     private fun tipRow(): View {
         val box = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
@@ -184,17 +217,11 @@ class MainActivity : Activity() {
             layoutParams = LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { bottomMargin = dp(8) }
         }
         box.addView(TextView(this).apply {
-            text = "账号通过官方扫码授权添加，凭据仅存本机"
+            text = "账号数据实时拉取，凭据仅存本机 · 点标题右侧「刷新」更新"
             textSize = 12f
             setTextColor(cSub)
             layoutParams = LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f)
         })
-        box.addView(smallButton("刷新") {
-            refreshAll()
-            toast("正在刷新全部账号数据…")
-            refreshStatesAsync(force = true)
-        })
-        box.addView(primaryButton("添加账号") { showScanLoginDialog() })
         return box
     }
 
@@ -210,6 +237,18 @@ class MainActivity : Activity() {
             layoutParams = LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT)
         }
         inner.addView(accountContainer)
+        // 豆包签到分区：与 WorkBuddy 账号完全独立（豆包 Cookie 登录，非扫码 OAuth）
+        doubaoContainer = LinearLayout(this@MainActivity).apply {
+            orientation = LinearLayout.VERTICAL
+            layoutParams = LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = dp(20) }
+        }
+        inner.addView(doubaoContainer)
+        // 电信 TeleAgent 签到分区：独立 X-Token 登录，与 WorkBuddy、豆包都独立
+        teleagentContainer = LinearLayout(this@MainActivity).apply {
+            orientation = LinearLayout.VERTICAL
+            layoutParams = LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = dp(20) }
+        }
+        inner.addView(teleagentContainer)
     }
 
     private fun buildLogPage(): ScrollView = ScrollView(this).apply {
@@ -266,9 +305,13 @@ class MainActivity : Activity() {
         settingsHint = TextView(this@MainActivity).apply {
             textSize = 12f
             setTextColor(cSub)
+            maxLines = 10
+            ellipsize = null
             layoutParams = LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { bottomMargin = dp(4) }
         }
         card1.addView(settingsHint)
+        card1.addView(primaryButton("添加账号") { showScanLoginDialog() })
+        card1.addView(bodyText("添加 WorkBuddy 账号：默认扫码授权；若桌面端或另一台设备未登录，可在弹窗里点「点此在页面内登录」，直接在 App 内完成官方登录，凭据仅存本机。"))
         card1.addView(bodyText("操作模式：纯手动。签到、领奖、猫猫旅行派遣都在每个账号卡片上单独点击完成；本应用不执行自动签到、自动旅行或批量任务。"))
         card1.addView(bodyText("数据刷新为点击操作时即时拉取；每个账号使用自己的授权独立读取，互不干扰。"))
         inner.addView(card1)
@@ -355,10 +398,10 @@ class MainActivity : Activity() {
 
     private fun refreshHeader() {
         val logged = accounts.count { store.loadToken(it.id) != null }
-        tvHeaderMeta.text = "${accounts.size} 个账号模块 · $logged 个已登录 · v2.5.3"
-        tvBadge.text = if (logged > 0) "服务正常" else "尚未登录"
-        tvBadge.setTextColor(if (logged > 0) cGreen else cOff)
-        tvBadge.background = rounded(if (logged > 0) cGreenBg else cWarnBg, 12)
+        tvHeaderMeta.text = "${accounts.size} 个 WorkBuddy · $logged 已登录 · ${doubaoAccounts.size} 豆包 · ${teleagentAccounts.size} TeleAgent · v${BuildConfig.VERSION_NAME}"
+        tvBadge.text = if (logged > 0 || doubaoAccounts.isNotEmpty() || teleagentAccounts.isNotEmpty()) "服务正常" else "尚未登录"
+        tvBadge.setTextColor(if (logged > 0 || doubaoAccounts.isNotEmpty() || teleagentAccounts.isNotEmpty()) cGreen else cOff)
+        tvBadge.background = rounded(if (logged > 0 || doubaoAccounts.isNotEmpty() || teleagentAccounts.isNotEmpty()) cGreenBg else cWarnBg, 12)
     }
 
     private fun refreshAccounts() {
@@ -372,7 +415,7 @@ class MainActivity : Activity() {
                 layoutParams = LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT)
             }
             empty.addView(TextView(this).apply {
-                text = "还没有账号，点右上角「添加账号」\n扫码后即可看到实时状态"
+                text = "还没有账号，到「设置」页点「添加账号」\n扫码或在页面内登录后即可看到实时状态"
                 textSize = 13f
                 setTextColor(cSub)
                 gravity = Gravity.CENTER
@@ -382,6 +425,8 @@ class MainActivity : Activity() {
         }
         accountContainer.addView(duplicateWarning())
         accounts.forEach { accountContainer.addView(accountModule(it)) }
+        refreshDoubaoSection()
+        refreshTeleagentSection()
     }
 
     private fun duplicateWarning(): View {
@@ -411,7 +456,15 @@ class MainActivity : Activity() {
 
     private fun refreshSettings() {
         val account = accounts.firstOrNull { it.id == selectedId }
-        settingsHint.text = if (account == null) "当前没有选中账号" else "当前账号：${account.alias}"
+        settingsHint.text = if (account == null) {
+            "当前没有选中账号"
+        } else {
+            val logged = store.loadToken(account.id) != null
+            "当前账号：${account.alias}\n" +
+                "UID：${maskUid(account.openId.ifBlank { account.id })}\n" +
+                "登录状态：${if (logged) "已登录" else "未登录"}\n" +
+                "账号总数：${accounts.size} 个"
+        }
     }
 
     private fun refreshLogs() {
@@ -506,11 +559,22 @@ class MainActivity : Activity() {
         }
         stats.addView(statBox("积分余额", balanceText(live), true))
         stats.addView(statBox("今日获得", live.todayEarned.toString(), false))
+        stats.addView(statBox("今日消耗", usedText(live), false))
         stats.addView(statBox("连续签到", "${live.streakDays}天", false))
+        stats.addView(statBox("本月签到", monthText(live), false, live.monthEstimated))
         card.addView(stats)
+        // 服务端不返回逐日签到明细，本月签到是按连续签到天数推算的，必须显式标注口径
+        if (live.monthEstimated) {
+            card.addView(TextView(this).apply {
+                text = "本月签到为推算值：服务端未提供逐日明细，按连续签到天数换算"
+                textSize = 10f
+                setTextColor(cSub)
+                layoutParams = LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = dp(4) }
+            })
+        }
 
         if (token == null) {
-            card.addView(bodyText("未登录：点顶部「添加账号」扫码授权后显示实时积分与旅行状态。"))
+            card.addView(bodyText("未登录：到「设置」页点「添加账号」，扫码或在页面内登录后显示实时积分与旅行状态。"))
         } else if (live.error.isNotBlank()) {
             card.addView(bodyText("状态同步失败：${live.error}"))
         }
@@ -531,7 +595,7 @@ class MainActivity : Activity() {
         grid.addView(statBox("猫咪", live.buddy.ifBlank { "—" }, false))
         grid.addView(statBox("地点", live.travelLocation.ifBlank { "—" }, false))
         grid.addView(statBox("时间", travelStateText(live), false))
-        grid.addView(statBox("今日积分", live.travelReward.toString(), false))
+        grid.addView(statBox("今日积分", live.earnedTravel.toString(), false))
         travel.addView(grid)
         travel.addView(flatRow().apply {
             layoutParams = LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = dp(8) }
@@ -558,7 +622,7 @@ class MainActivity : Activity() {
         }
         actions.addView(checkinBtn)
         actions.addView(smallButton("今日获得") { selectThen(account) { showEarnDialog(account) } })
-        actions.addView(smallButton("领奖") { selectThen(account) { runClaim(account) } })
+        actions.addView(smallButton("领奖") { selectThen(account) { showClaimDialog(account) } })
         // 今日已派遣：/travel/records 按 travel_date==今天 计数，>0 即灰化，避免重复派遣触发服务端 403
         val dispatchedToday = live.travelRecordsToday > 0
         val departEnabled = token != null && !dispatchedToday
@@ -577,7 +641,7 @@ class MainActivity : Activity() {
         return card
     }
 
-    private fun statBox(label: String, value: String, gold: Boolean): LinearLayout = LinearLayout(this).apply {
+    private fun statBox(label: String, value: String, gold: Boolean, estimated: Boolean = false): LinearLayout = LinearLayout(this).apply {
         orientation = LinearLayout.VERTICAL
         gravity = Gravity.CENTER
         layoutParams = LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f)
@@ -595,11 +659,35 @@ class MainActivity : Activity() {
             gravity = Gravity.CENTER
             maxLines = 1
         })
+        if (estimated) {
+            addView(TextView(this@MainActivity).apply {
+                text = "推算"
+                textSize = 9f
+                setTextColor(cSub)
+                gravity = Gravity.CENTER
+            })
+        }
     }
+
+    /**
+     * 本月签到天数：-1（无可用数据源）显示「—」；其余显示天数。
+     * 数据源优先级与口径见 OAuthClient.countMonthCheckins / estimateMonthCheckins，
+     * 推算值由 statBox 的「推算」角标与卡片下方说明显式标注，不与实测值混淆。
+     */
+    private fun monthText(live: LiveState): String =
+        if (live.monthCheckinDays < 0) "—" else "${live.monthCheckinDays}天"
 
     /** 积分余额来自余额接口，可能是小数；拉取失败显示「—」，不伪装成 0。 */
     private fun balanceText(live: LiveState): String {
         val value = live.creditBalance
+        if (value < 0.0) return "—"
+        return if (value % 1.0 == 0.0) value.toLong().toString()
+        else java.lang.String.format(Locale.getDefault(), "%.2f", value)
+    }
+
+    /** 今日消耗来自逐条明细求和；-1 表示接口未通，显示「—」不伪装成 0。 */
+    private fun usedText(live: LiveState): String {
+        val value = live.todayUsed
         if (value < 0.0) return "—"
         return if (value % 1.0 == 0.0) value.toLong().toString()
         else java.lang.String.format(Locale.getDefault(), "%.2f", value)
@@ -618,7 +706,11 @@ class MainActivity : Activity() {
             return when (live.travelState) {
                 "traveling" -> "${live.travelLocation.ifBlank { "—" }} · ${live.travelRemaining / 60} 分钟后到达"
                 "arrived" -> "${live.travelLocation.ifBlank { "—" }} · 待领取 ${live.travelReward} 积分"
-                "idle" -> if (live.travelLimit) "今日旅行已完成" else "可派遣"
+                "idle" -> {
+                    val base = if (live.travelLimit) "今日旅行已完成" else "可派遣"
+                    if (live.travelLocation.isBlank()) base
+                    else "$base · 最近出行 ${live.travelLocation}"
+                }
                 else -> live.travelState
             }
         }
@@ -706,11 +798,27 @@ class MainActivity : Activity() {
                 topMargin = dp(12)
             }
         }
+        // 桌面端 / 手机 App 未登录时，二维码无法被「另一端」确认。
+        // 官方 authUrl 本身就是完整登录页，这里提供 App 内 WebView 自行登录的入口。
+        val btnWebLogin = Button(this).apply {
+            text = "另一端未登录？点此在页面内登录"
+            isAllCaps = false
+            isEnabled = false
+            visibility = View.GONE
+            textSize = 12f
+            setTextColor(Color.WHITE)
+            background = rounded(cGreen, 8)
+            layoutParams = LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply {
+                topMargin = dp(8)
+            }
+        }
+        root.addView(btnWebLogin)
         root.addView(btnDone)
 
         dialog.setContentView(root)
         dialog.setCanceledOnTouchOutside(false)
         dialog.show()
+        scanLoginDialog = dialog
 
         Thread {
             try {
@@ -725,9 +833,20 @@ class MainActivity : Activity() {
                     link.setOnClickListener {
                         startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(challenge.authUrl)))
                     }
-                    tvStep.text = "请用 WorkBuddy App 扫描二维码完成授权"
+                    tvStep.text = "请用 WorkBuddy App 扫描二维码完成授权；若另一端未登录，点下方绿色按钮在本页内登录"
                     btnDone.visibility = View.VISIBLE
                     btnDone.isEnabled = true
+                    btnWebLogin.visibility = View.VISIBLE
+                    btnWebLogin.isEnabled = true
+                    btnWebLogin.setOnClickListener {
+                        startActivityForResult(
+                            Intent(this@MainActivity, WorkbuddyLoginActivity::class.java).apply {
+                                putExtra(WorkbuddyLoginActivity.EXTRA_STATE, challenge.state)
+                                putExtra(WorkbuddyLoginActivity.EXTRA_AUTH_URL, challenge.authUrl)
+                            },
+                            REQUEST_WB_LOGIN
+                        )
+                    }
                 }
             } catch (e: Exception) {
                 runOnUiThread { tvStep.text = "获取授权二维码失败：${e.message ?: "未知错误"}" }
@@ -772,6 +891,7 @@ class MainActivity : Activity() {
                             }
                             if (saved) {
                                 try { dialog.dismiss() } catch (_: Throwable) {}
+                                scanLoginDialog = null
                                 refreshAll()
                                 refreshStatesAsync()
                                 toast("已添加：${result.nickname}")
@@ -823,6 +943,35 @@ class MainActivity : Activity() {
         persist()
     }
 
+    /**
+     * 落地「页面内登录」结果：重复凭据拦截 + 保存 + 立即刷新。
+     * 与扫码流程共用同一套口径；返回 null 表示成功，否则是可直接展示的错误文案。
+     * 保存失败时写 crash.log 与运行日志，不吞异常、不伪造账号。
+     */
+    private fun applyLoginResult(result: LoginResult): String? {
+        val duplicate = accounts.firstOrNull { other ->
+            other.id != result.uid &&
+                store.loadToken(other.id)?.accessToken == result.token.accessToken
+        }
+        if (duplicate != null) {
+            return "这次拿到的凭据与已有账号「${duplicate.alias}」相同。请在 WorkBuddy App 退出旧账号后重新添加。"
+        }
+        return try {
+            addLoginResult(result)
+            addLog("页面内登录：${result.nickname} (${maskUid(result.uid)})")
+            try { scanLoginDialog?.dismiss() } catch (_: Throwable) {}
+            scanLoginDialog = null
+            refreshAll()
+            refreshStatesAsync()
+            toast("已添加：${result.nickname}")
+            null
+        } catch (e: Throwable) {
+            appendCrash("保存页面内登录结果", e)
+            addLog("保存页面内登录结果失败：${e.javaClass.simpleName}: ${e.message}")
+            "账号保存失败：${e.javaClass.simpleName}: ${e.message}；请重新添加"
+        }
+    }
+
     // ---------- 实时状态与操作 ----------
 
     /**
@@ -865,8 +1014,12 @@ class MainActivity : Activity() {
                         done()
                         return@Thread
                     }
-                    states[account.id] = OAuthClient.fetchState(token)
+                    val live = OAuthClient.fetchState(token)
+                    states[account.id] = live
                     addLog("状态刷新 ${account.alias}（${account.id.take(6)}）完成")
+                    if (live.monthDebug.isNotBlank()) {
+                        addLog("本月签到数据源 ${account.alias}：${live.monthDebug}")
+                    }
                 } catch (e: Exception) {
                     appendCrash("状态刷新-${account.alias}", e)
                     states[account.id] = LiveState(
@@ -904,6 +1057,142 @@ class MainActivity : Activity() {
                 runOnUiThread { toast("签到失败：${e.message ?: "未知错误"}") }
             }
         }.start()
+    }
+
+    /**
+     * 领奖清单：分「猫猫旅行奖励」和「连续奖励分档」两组。
+     * 按钮三态：领取（可点，蓝）/ 已领、未领、—（灰，不可点）。
+     * 连续奖励按用户选择只展示状态，领取按钮点击仅提示，不调用兑换接口。
+     */
+    private fun showClaimDialog(account: AccountProfile) {
+        val token = store.loadToken(account.id)
+        if (token == null) { toast("该账号未登录"); return }
+        val holder = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(20), dp(14), dp(20), dp(6))
+            addView(TextView(this@MainActivity).apply {
+                text = "正在拉取「${account.alias}」的奖励状态…"
+                textSize = 13f
+                setTextColor(cSub)
+            })
+        }
+        val dialog = AlertDialog.Builder(this)
+            .setTitle("${account.alias} · 奖励领取")
+            .setView(holder)
+            .setPositiveButton("关闭", null)
+            .show()
+        Thread {
+            val live: LiveState
+            try {
+                live = OAuthClient.fetchState(token)
+                states[account.id] = live
+            } catch (e: Exception) {
+                appendCrash("奖励清单-${account.alias}", e)
+                runOnUiThread {
+                    holder.removeAllViews()
+                    holder.addView(TextView(this).apply {
+                        text = "拉取失败：${e.message ?: "未知错误"}"
+                        textSize = 13f
+                        setTextColor(cOff)
+                    })
+                }
+                return@Thread
+            }
+            runOnUiThread {
+                holder.removeAllViews()
+
+                // 组一：猫猫旅行奖励
+                holder.addView(TextView(this@MainActivity).apply {
+                    text = "猫猫旅行奖励"
+                    textSize = 13f
+                    typeface = Typeface.DEFAULT_BOLD
+                    setTextColor(cBlue)
+                    layoutParams = LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = dp(4) }
+                })
+                val travelStateKnown = live.travelState.isNotBlank()
+                val travelLabel = if (!travelStateKnown) "—"
+                else when (live.travelState) {
+                    "arrived" -> "领取"
+                    "idle" -> if (live.travelRecordsToday > 0) "已领" else "未领"
+                    "traveling" -> "未领"
+                    else -> "—"
+                }
+                val travelDesc = if (!travelStateKnown) "旅行状态未取到"
+                else "${live.travelLocation.ifBlank { "旅行" }} · 单次 ${live.travelReward} / 今日 ${live.earnedTravel} 积分" +
+                    (if (live.travelState == "arrived") "（已到达）" else "")
+                holder.addView(rewardRow("猫猫旅行", travelDesc, travelLabel) {
+                    if (travelLabel == "领取") {
+                        dialog.dismiss()
+                        runClaim(account)
+                    }
+                })
+
+                // 组二：连续奖励分档（连续签到按自然月计算，每月 1 日重置；
+                // 实测 2026-12-01：streak.days=1 / next_tier="7d" / remaining=6，
+                // 与主卡片「连续签到」的跨月滚动口径是两个数，不能混用）
+                val monthStreak = live.redeem.monthStreakDays
+                val streakLabel = if (monthStreak >= 0) "本月连续签到 $monthStreak 天" else "本月连续签到 —"
+                val nextHint = when {
+                    live.redeem.nextTier.isEmpty() || live.redeem.nextTierRemaining < 0 -> ""
+                    else -> "，距 ${live.redeem.nextTier.replace("d", " 天")}档还差 ${live.redeem.nextTierRemaining} 天"
+                }
+                holder.addView(TextView(this@MainActivity).apply {
+                    text = "连续奖励分档（按自然月计算，$streakLabel$nextHint）"
+                    textSize = 13f
+                    typeface = Typeface.DEFAULT_BOLD
+                    setTextColor(cBlue)
+                    layoutParams = LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = dp(14) }
+                })
+                val tierMap = live.redeem.tiers.associateBy { it.days }
+                listOf(7, 14, 28).forEach { days ->
+                    val tierStatus = if (!live.redeem.loaded) "—" else when (tierMap[days]?.status) {
+                        "claimed" -> "已领"
+                        "available" -> "领取"
+                        "locked" -> "未领"
+                        else -> "—"
+                    }
+                    val reward = when (days) {
+                        7 -> "能量 + 补登卡 + 抽奖"
+                        14 -> "50 积分 + 能量 + 补登卡 + 抽奖"
+                        else -> "150 积分 + 能量 + 补登卡 + 抽奖"
+                    }
+                    holder.addView(rewardRow("连续 $days 天", reward, tierStatus) {
+                        toast("连续奖励需真实兑换，本版本仅展示状态，请在 WorkBuddy 客户端操作")
+                    })
+                }
+
+                holder.addView(bodyText("说明：「领取」可点；「已领」「未领」「—」为灰色不可点。「—」表示接口未返回，不等于未领。连续奖励仅展示状态，不执行兑换。连续签到奖励按一个自然月计算（每月 1 日重新起算），与主卡片「连续签到」的跨月滚动天数是两个口径。"))
+                if (live.error.isNotBlank()) holder.addView(bodyText("部分接口失败：${live.error}"))
+                refreshAll()
+            }
+        }.start()
+    }
+
+    /** 奖励清单的一行：左侧标题+说明，右侧三态按钮。 */
+    private fun rewardRow(title: String, desc: String, status: String, onClick: () -> Unit): View {
+        val row = flatRow().apply {
+            gravity = Gravity.CENTER_VERTICAL
+            layoutParams = LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = dp(8) }
+        }
+        val left = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            layoutParams = LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f)
+        }
+        left.addView(TextView(this).apply { text = title; textSize = 12f; setTextColor(cText) })
+        left.addView(TextView(this).apply { text = desc; textSize = 10f; setTextColor(cSub) })
+        row.addView(left)
+        val canClaim = status == "领取"
+        row.addView(Button(this).apply {
+            text = status
+            isAllCaps = false
+            textSize = 11f
+            isEnabled = canClaim
+            setTextColor(if (canClaim) Color.WHITE else cSub)
+            background = rounded(if (canClaim) cBlue else cLine, 8)
+            layoutParams = LinearLayout.LayoutParams(dp(72), WRAP_CONTENT)
+            setOnClickListener { onClick() }
+        })
+        return row
     }
 
     private fun runClaim(account: AccountProfile) {
@@ -1000,6 +1289,7 @@ class MainActivity : Activity() {
                 listOf(
                     "签到获得" to "${live.earnedCheckin}（${if (live.todayCheckedIn) "今日已签" else "今日未签"}）",
                     "旅行奖励" to "${live.earnedTravel} 积分（${live.travelRecordsToday} 次出行）",
+                    "今日消耗" to "${usedText(live)} 积分（${live.usedRequests} 条明细）",
                     "积分余额" to balanceText(live),
                     "签到累计积分" to live.totalCredits.toString(),
                     "连续签到" to "${live.streakDays} 天"
@@ -1023,7 +1313,7 @@ class MainActivity : Activity() {
                 if (live.error.isNotBlank()) {
                     holder.addView(bodyText("部分接口失败：${live.error}"))
                 }
-                holder.addView(bodyText("口径：今日获得 = 签到积分（今日已签才计入）+ 今日旅行奖励（按 travel_date 汇总）。"))
+                holder.addView(bodyText("口径：今日获得 = 签到积分（今日已签才计入）+ 今日旅行奖励（按 travel_date 汇总）。今日消耗 = 用量明细 credit 逐条求和、按 requestId 去重；接口不通显示「—」。"))
                 refreshAll()
             }
         }.start()
@@ -1063,7 +1353,11 @@ class MainActivity : Activity() {
         try {
             store.importBackup(text)
             accounts = store.load()
+            doubaoAccounts = store.loadDoubao()
+            teleagentAccounts = store.loadTeleagent()
             states.clear()
+            doubaoStates.clear()
+            teleagentStates.clear()
             selectedId = store.getActiveAccount()?.takeIf { id -> accounts.any { it.id == id } }
                 ?: accounts.firstOrNull()?.id
             refreshAll()
@@ -1086,6 +1380,664 @@ class MainActivity : Activity() {
     private fun persist() {
         store.save(accounts)
         store.setActiveAccount(selectedId)
+    }
+
+    // ---------- 豆包签到（独立登录：WebView Cookie，非 WorkBuddy OAuth） ----------
+
+    private fun refreshDoubaoSection() {
+        doubaoContainer.removeAllViews()
+        if (doubaoAccounts.isEmpty()) {
+            val empty = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                background = GlassDrawable(false)
+                setPadding(dp(16), dp(20), dp(16), dp(20))
+                gravity = Gravity.CENTER
+                layoutParams = LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT)
+            }
+            empty.addView(TextView(this).apply {
+                text = "还没有豆包账号\n点「添加豆包账号」在豆包登录页登录即可"
+                textSize = 13f
+                setTextColor(cSub)
+                gravity = Gravity.CENTER
+            })
+            empty.addView(primaryButton("添加豆包账号") { showDoubaoLogin() })
+            doubaoContainer.addView(empty)
+            return
+        }
+        doubaoContainer.addView(doubaoSectionHeader())
+        doubaoAccounts.forEach { doubaoContainer.addView(doubaoModule(it)) }
+    }
+
+    private fun doubaoSectionHeader(): View {
+        val head = flatRow().apply {
+            gravity = Gravity.CENTER_VERTICAL
+            layoutParams = LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { bottomMargin = dp(8) }
+        }
+        head.addView(TextView(this).apply {
+            text = "🫘 豆包签到（独立登录）"
+            textSize = 15f
+            typeface = Typeface.DEFAULT_BOLD
+            setTextColor(cText)
+            layoutParams = LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f)
+        })
+        head.addView(primaryButton("添加豆包账号") { showDoubaoLogin() })
+        return head
+    }
+
+    /** 豆包「今日消耗」：来自官方用量时间线；-1（接口未通）显示「—」，不伪装成 0。 */
+    private fun doubaoUsedText(value: Double): String {
+        if (value < 0) return "—"
+        return if (value % 1.0 == 0.0) value.toLong().toString()
+        else String.format(Locale.getDefault(), "%.2f", value)
+    }
+
+    private fun doubaoModule(account: DoubaoAccount): View {
+        val live = doubaoStates[account.id] ?: DoubaoClient.DoubaoState.UNKNOWN
+        val card = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            background = GlassDrawable(false)
+            setPadding(dp(14), dp(12), dp(14), dp(12))
+            layoutParams = LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { bottomMargin = dp(12) }
+        }
+
+        val headRow = flatRow().apply { gravity = Gravity.CENTER_VERTICAL }
+        headRow.addView(TextView(this).apply {
+            text = account.alias
+            textSize = 16f
+            typeface = Typeface.DEFAULT_BOLD
+            setTextColor(cText)
+            layoutParams = LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f)
+        })
+        val checked = live.checkedInToday == true
+        headRow.addView(tag(if (checked) "今日已领" else if (live.checkedInToday == null) "状态未取到" else "今日未领",
+            if (checked) cGreenBg else cWarnBg, if (checked) cGreen else cGold))
+        headRow.addView(TextView(this).apply {
+            text = "删除"
+            textSize = 11f
+            setTextColor(cOff)
+            setPadding(dp(8), dp(3), dp(8), dp(3))
+            background = rounded(Color.rgb(249, 234, 234), 6)
+            var armed = false
+            setOnClickListener {
+                if (!armed) {
+                    armed = true
+                    text = "再点确认"
+                    postDelayed({ if (armed) { armed = false; text = "删除" } }, 6000)
+                } else {
+                    store.deleteDoubao(account.id)
+                    doubaoAccounts.removeAll { it.id == account.id }
+                    doubaoStates.remove(account.id)
+                    addLog("删除豆包账号：${account.alias}")
+                    persistDoubao()
+                    refreshAll()
+                    toast("已删除")
+                }
+            }
+        })
+        card.addView(headRow)
+
+        card.addView(TextView(this).apply {
+            text = "登录时间：${account.loggedAt.ifBlank { "—" }}\n" +
+                "凭据为豆包官网会话 Cookie，与 WorkBuddy 账号完全独立"
+            textSize = 11f
+            setTextColor(cSub)
+            layoutParams = LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = dp(4) }
+        })
+
+        val stats = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            layoutParams = LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = dp(10) }
+        }
+        stats.addView(statBox("连续签到", if (live.continuousDays >= 0) "${live.continuousDays}天" else "—", false))
+        stats.addView(statBox("今日获得", if (live.todayReward >= 0) "${live.todayReward}" else "—", true))
+        stats.addView(statBox("今日消耗", doubaoUsedText(live.todayUsed), false))
+        stats.addView(statBox("登录状态", if (live.loaded) "已连接" else "—", false))
+        card.addView(stats)
+
+        // 活动赠送额度：签到奖励的实际额度池（权威数据源，插件实测 cookie 鉴权即可）
+        if (live.incentiveTotal >= 0 || live.incentiveUsed >= 0) {
+            val totalTxt = if (live.incentiveTotal >= 0) "${live.incentiveTotal}" else "—"
+            val usedTxt = if (live.incentiveUsed >= 0) "${live.incentiveUsed}" else "—"
+            card.addView(TextView(this).apply {
+                text = "活动赠送额度：已用 $usedTxt / 共 $totalTxt（签到奖励的实际落点）"
+                textSize = 11f
+                setTextColor(cSub)
+                layoutParams = LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = dp(6) }
+            })
+        }
+
+        if (live.error.isNotBlank()) {
+            card.addView(TextView(this).apply {
+                text = "状态异常：${live.error}"
+                textSize = 10f
+                setTextColor(cOff)
+                layoutParams = LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = dp(4) }
+            })
+        }
+
+        // 豆包签到：直连官方 landing/checkin 接口（服务端按天幂等）。
+        // 「刷新状态」走同一接口，因此刷新即补签；「去签到」为显式触发。
+        card.addView(TextView(this).apply {
+            text = "签到说明：直连豆包官方 landing/checkin 接口领取今日奖励（官方规则 200/天，周一翻倍）；" +
+                "今日消耗来自官方用量时间线，按自然日汇总。签到接口按自然天幂等，" +
+                "当天已签则不再重复发放；「刷新状态」会同时补签。接口不通一律显示「—」。"
+            textSize = 10f
+            setTextColor(cSub)
+            layoutParams = LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = dp(6) }
+        })
+        val actions = row()
+        (actions.layoutParams as LinearLayout.LayoutParams).topMargin = dp(10)
+        actions.addView(smallButton("刷新状态") { refreshDoubaoAsync(force = true, single = account) })
+        actions.addView(smallButton(if (checked) "已领今日" else "签到领额度") {
+            runDoubaoCheckin(account)
+        })
+        card.addView(actions)
+        return card
+    }
+
+    /**
+     * 豆包签到：直连官方 landing/checkin。
+     * 成功后回查状态，把「今日已领 / 连续天数 / 今日获得 / 今日消耗」写回卡片。
+     */
+    private fun runDoubaoCheckin(account: DoubaoAccount) {
+        toast("签到中…")
+        Thread {
+            try {
+                when (val result = DoubaoClient.checkin(this@MainActivity, account.cookie)) {
+                    is DoubaoClient.CheckinResult.Success -> {
+                        val days = if (result.continuousDays >= 0) "连续 ${result.continuousDays} 天" else "连续天数未取到"
+                        val reward = if (result.reward >= 0) "，额度 ${result.reward}" else ""
+                        val prefix = if (result.alreadySigned) "今日已签到" else "签到成功"
+                        runOnUiThread {
+                            toast("$prefix（$days$reward）")
+                            addLog("豆包签到 ${account.alias}: $prefix $days$reward")
+                        }
+                        refreshDoubaoAsync(force = true, single = account)
+                    }
+                    is DoubaoClient.CheckinResult.Failed -> {
+                        runOnUiThread {
+                            toast("签到失败：${result.reason}")
+                            addLog("豆包签到 ${account.alias} 失败：${result.reason}")
+                        }
+                        refreshDoubaoAsync(force = true, single = account)
+                    }
+                }
+            } catch (e: Exception) {
+                runOnUiThread { toast("签到异常：${e.message ?: "未知错误"}") }
+            }
+        }.start()
+    }
+
+    /** 豆包登录：WebView 独立登录页，成功后 Cookie 回传并加密保存。 */
+    private fun showDoubaoLogin() {
+        startActivityForResult(
+            Intent(this, DoubaoLoginActivity::class.java),
+            REQUEST_DOUBAO_LOGIN
+        )
+    }
+
+    override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+        super.onActivityResult(requestCode, resultCode, data)
+        if (requestCode == REQUEST_WB_LOGIN) {
+            if (resultCode != RESULT_OK || data == null) return
+            val uid = data.getStringExtra(WorkbuddyLoginActivity.EXTRA_UID).orEmpty()
+            val accessToken = data.getStringExtra(WorkbuddyLoginActivity.EXTRA_ACCESS_TOKEN).orEmpty()
+            if (uid.isBlank() || accessToken.isBlank()) {
+                toast("未取到 WorkBuddy 账号凭据，请重试")
+                return
+            }
+            val nickname = data.getStringExtra(WorkbuddyLoginActivity.EXTRA_NICKNAME)
+                .orEmpty().ifBlank { "WorkBuddy用户" }
+            val domain = data.getStringExtra(WorkbuddyLoginActivity.EXTRA_DOMAIN)
+                .orEmpty().ifBlank { "www.codebuddy.cn" }
+            // 与扫码流程一致：expiresAt 取 Long.MAX_VALUE（该端点不下发有效期）。
+            val token = TokenBundle(
+                accessToken = accessToken,
+                refreshToken = "",
+                tokenType = "Bearer",
+                expiresIn = 0L,
+                expiresAt = Long.MAX_VALUE,
+                scope = "",
+                openId = uid,
+                nickname = nickname,
+                avatar = "",
+                domain = domain
+            )
+            val error = applyLoginResult(LoginResult(uid, nickname, domain, token))
+            if (error != null) toast(error)
+            return
+        }
+        if (requestCode == REQUEST_DOUBAO_LOGIN) {
+            if (resultCode != RESULT_OK) return
+            val cookie = data?.getStringExtra("cookie").orEmpty()
+            val loggedAt = data?.getStringExtra("loggedAt").orEmpty()
+            if (cookie.isBlank() || !cookie.contains("sessionid=")) {
+                toast("未取到豆包登录态，请重试")
+                return
+            }
+            val alias = DoubaoAccount.newAlias(doubaoAccounts)
+            val account = DoubaoAccount(
+                id = UUID.randomUUID().toString(),
+                alias = alias,
+                cookie = cookie,
+                loggedAt = loggedAt
+            )
+            doubaoAccounts.add(account)
+            store.saveDoubao(doubaoAccounts)
+            addLog("豆包登录：$alias（WebView Cookie）")
+            toast("已添加：$alias")
+            refreshAll()
+            refreshDoubaoAsync(force = true)
+            return
+        }
+        if (requestCode == REQUEST_TELEAGENT_WELFARE) {
+            val message = data?.getStringExtra("message").orEmpty()
+            val ok = data?.getBooleanExtra("ok", false) ?: false
+            if (message.isNotBlank()) {
+                addLog("TeleAgent 福利社签到：$message")
+                toast(message)
+            }
+            if (ok) {
+                val id = teleagentWelfareTargetId
+                if (id != null) {
+                    val current = teleagentStates[id] ?: TeleagentClient.TeleagentState.UNKNOWN
+                    teleagentStates[id] = current.copy(loaded = true, claimedToday = true)
+                    refreshAll()
+                }
+                refreshTeleagentAsync(force = true)
+            }
+            return
+        }
+        if (requestCode != REQUEST_TELEAGENT_LOGIN || resultCode != RESULT_OK) return
+        val token = data?.getStringExtra("token").orEmpty()
+        val loggedAt = data?.getStringExtra("loggedAt").orEmpty()
+        val debug = data?.getStringExtra("debug").orEmpty()
+        // 全部候选值（WebView 扫到的所有含 JWT 的值），逐一验证避免只试第一个就放弃
+        val scanned = runCatching {
+            org.json.JSONArray(data?.getStringExtra("candidates").orEmpty()).let { arr ->
+                (0 until arr.length()).map { arr.opt(it)?.toString().orEmpty() }.filter { it.isNotBlank() }
+            }
+        }.getOrDefault(emptyList()).ifEmpty { listOf(token) }
+        if (token.isBlank() && scanned.isEmpty()) {
+            toast("未取到 TeleAgent 登录态，请重试")
+            return
+        }
+        Thread {
+            try {
+                // 2026-12-01 实测（本机真实凭据）：X-Token 传裸 JWT 或「租户:JWT」都能 200 通过，
+                // 官方 token 真身是 Cookie operationToken（值形如 <tenant>:<JWT>）。
+                // 因此按顺序试：原样 → 去掉租户前缀的裸 JWT → 常见租户前缀补全。
+                val tenants = listOf("web", "teleagent", "teleai", "chinatelecom", "h5", "app", "pc", "desktop")
+                val candidates = buildList {
+                    scanned.forEach { raw ->
+                        add(raw)
+                        val jwt = raw.substringAfter(":", missingDelimiterValue = raw)
+                        if (jwt != raw) add(jwt)          // 去掉租户前缀的裸 JWT
+                        if (!raw.contains(":")) {
+                            tenants.forEach { add("$it:$jwt") }
+                        }
+                    }
+                }.distinct()
+                var nickname = ""
+                var usedToken = token
+                var tenantNote = "原样"
+                var lastError = ""
+                for (candidate in candidates) {
+                    try {
+                        nickname = TeleagentClient.fetchUserInfo(candidate)
+                        usedToken = candidate
+                        tenantNote = when {
+                            candidate.contains(":") && candidate.startsWith("Em") -> "原样（租户前缀）"
+                            candidate.contains(":") -> "租户前缀「${candidate.substringBefore(':')}」验证通过"
+                            else -> "裸 JWT 直接通过"
+                        }
+                        break
+                    } catch (e: Exception) {
+                        lastError = e.message ?: "未知错误"
+                        // 换下一个候选
+                    }
+                }
+                if (nickname.isBlank()) {
+                    runOnUiThread {
+                        AlertDialog.Builder(this)
+                            .setTitle("TeleAgent 登录态验证失败")
+                            .setMessage("扫描到 ${scanned.size} 个候选凭据，共 ${candidates.size} 种组合（原样 / 去租户前缀 / 常见租户前缀补全）均未通过验证。\n\n最后一次服务端返回：$lastError\n\n诊断信息（反馈给我即可定位）：\n$debug")
+                            .setPositiveButton("知道了", null)
+                            .show()
+                    }
+                    addLog("TeleAgent 登录态全部候选验证失败：$lastError；$debug")
+                    return@Thread
+                }
+                runOnUiThread {
+                    val alias = nickname.ifBlank { TeleagentAccount.newAlias(teleagentAccounts) }
+                    val account = TeleagentAccount(
+                        id = UUID.randomUUID().toString(),
+                        alias = alias,
+                        token = usedToken,
+                        loggedAt = loggedAt
+                    )
+                    teleagentAccounts.add(account)
+                    store.saveTeleagent(teleagentAccounts)
+                    addLog("TeleAgent 登录：$alias（X-Token，$tenantNote，来源 $debug）")
+                    toast("已添加：$alias")
+                    refreshAll()
+                    refreshTeleagentAsync(force = true)
+                }
+            } catch (e: Exception) {
+                runOnUiThread {
+                    toast("登录态验证失败：${e.message ?: "token 可能已失效"}（${debug.take(50)}）")
+                }
+            }
+        }.start()
+    }
+
+    /** 拉取豆包账号签到状态。force=true 跳过节流；single 只刷单个账号。 */
+    private fun refreshDoubaoAsync(force: Boolean = false, single: DoubaoAccount? = null) {
+        val targets = if (single != null) {
+            listOfNotNull(doubaoAccounts.firstOrNull { it.id == single.id })
+        } else {
+            doubaoAccounts.filter {
+                force || System.currentTimeMillis() - (doubaoStates[it.id]?.updatedAt ?: 0L) >= 30000L
+            }
+        }
+        if (targets.isEmpty()) return
+        addLog("${if (force) "手动" else "自动"}刷新豆包 ${targets.size} 个账号")
+        val doneLock = Any()
+        var remaining = targets.size
+        val results = mutableListOf<String>()
+        val done = {
+            synchronized(doneLock) {
+                remaining -= 1
+                if (remaining <= 0) {
+                    runOnUiThread {
+                        safeUi("豆包刷新结果") { refreshAll() }
+                        toast("豆包状态已同步：" + results.joinToString("；"))
+                    }
+                }
+            }
+        }
+        targets.forEach { account ->
+            Thread {
+                try {
+                    val state = DoubaoClient.fetchState(this@MainActivity, account.cookie)
+                    doubaoStates[account.id] = state.copy(updatedAt = System.currentTimeMillis())
+                    val statusText = when (state.checkedInToday) {
+                        true -> "今日已领"
+                        false -> "今日未领"
+                        else -> "未取到"
+                    }
+                    val quotaText = if (state.incentiveTotal >= 0) "（活动额度 ${state.incentiveUsed}/${state.incentiveTotal}）" else ""
+                    synchronized(doneLock) { results.add("${account.alias} $statusText$quotaText") }
+                    addLog("豆包状态 ${account.alias}: $statusText$quotaText" +
+                        (if (state.error.isNotBlank()) "（${state.error}）" else ""))
+                } catch (e: Exception) {
+                    appendCrash("豆包状态-${account.alias}", e)
+                    addLog("豆包状态 ${account.alias} 失败：${e.message}")
+                    doubaoStates[account.id] = DoubaoClient.DoubaoState.UNKNOWN
+                    synchronized(doneLock) { results.add("${account.alias} 刷新失败") }
+                } finally {
+                    done()
+                }
+            }.start()
+        }
+    }
+
+    private fun persistDoubao() {
+        store.saveDoubao(doubaoAccounts)
+    }
+
+    // ---------- 电信 TeleAgent 签到（独立登录：WebView + X-Token，非 OAuth/Cookie） ----------
+
+    private fun refreshTeleagentSection() {
+        teleagentContainer.removeAllViews()
+        if (teleagentAccounts.isEmpty()) {
+            val empty = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                background = GlassDrawable(false)
+                setPadding(dp(16), dp(20), dp(16), dp(20))
+                gravity = Gravity.CENTER
+                layoutParams = LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT)
+            }
+            empty.addView(TextView(this).apply {
+                text = "还没有 TeleAgent 账号\n点「添加 TeleAgent 账号」在官网登录页登录即可"
+                textSize = 13f
+                setTextColor(cSub)
+                gravity = Gravity.CENTER
+            })
+            empty.addView(primaryButton("添加 TeleAgent 账号") { showTeleagentLogin() })
+            teleagentContainer.addView(empty)
+            return
+        }
+        teleagentContainer.addView(teleagentSectionHeader())
+        teleagentAccounts.forEach { teleagentContainer.addView(teleagentModule(it)) }
+    }
+
+    private fun teleagentSectionHeader(): View {
+        val head = flatRow().apply {
+            gravity = Gravity.CENTER_VERTICAL
+            layoutParams = LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { bottomMargin = dp(8) }
+        }
+        head.addView(TextView(this).apply {
+            text = "📡 电信 TeleAgent 签到（独立登录）"
+            textSize = 15f
+            typeface = Typeface.DEFAULT_BOLD
+            setTextColor(cText)
+            layoutParams = LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f)
+        })
+        head.addView(primaryButton("添加 TeleAgent 账号") { showTeleagentLogin() })
+        return head
+    }
+
+    private fun teleagentModule(account: TeleagentAccount): View {
+        val live = teleagentStates[account.id] ?: TeleagentClient.TeleagentState.UNKNOWN
+        val card = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            background = GlassDrawable(false)
+            setPadding(dp(14), dp(12), dp(14), dp(12))
+            layoutParams = LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { bottomMargin = dp(12) }
+        }
+
+        val headRow = flatRow().apply { gravity = Gravity.CENTER_VERTICAL }
+        headRow.addView(TextView(this).apply {
+            text = account.alias
+            textSize = 16f
+            typeface = Typeface.DEFAULT_BOLD
+            setTextColor(cText)
+            layoutParams = LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f)
+        })
+        val claimed = live.claimedToday == true
+        headRow.addView(tag(if (claimed) "今日已领" else if (live.claimedToday == null) "状态未取到" else "今日未领",
+            if (claimed) cGreenBg else cWarnBg, if (claimed) cGreen else cGold))
+        headRow.addView(TextView(this).apply {
+            text = "删除"
+            textSize = 11f
+            setTextColor(cOff)
+            setPadding(dp(8), dp(3), dp(8), dp(3))
+            background = rounded(Color.rgb(249, 234, 234), 6)
+            var armed = false
+            setOnClickListener {
+                if (!armed) {
+                    armed = true
+                    text = "再点确认"
+                    postDelayed({ if (armed) { armed = false; text = "删除" } }, 6000)
+                } else {
+                    store.deleteTeleagent(account.id)
+                    teleagentAccounts.removeAll { it.id == account.id }
+                    teleagentStates.remove(account.id)
+                    addLog("删除 TeleAgent 账号：${account.alias}")
+                    persistTeleagent()
+                    refreshAll()
+                    toast("已删除")
+                }
+            }
+        })
+        card.addView(headRow)
+
+        card.addView(TextView(this).apply {
+            text = "登录时间：${account.loggedAt.ifBlank { "—" }}\n" +
+                "凭据为官网 Web App 的 X-Token（operToken），与 WorkBuddy、豆包完全独立"
+            textSize = 11f
+            setTextColor(cSub)
+            layoutParams = LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = dp(4) }
+        })
+
+        val stats = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            layoutParams = LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = dp(10) }
+        }
+        stats.addView(statBox("连续签到", if (live.totalClaimDays >= 0) "${live.totalClaimDays}天" else "—", false))
+        stats.addView(statBox("今日已领", teleagentTodayClaimedText(live), true))
+        stats.addView(statBox("今日消耗", teleagentUsedText(live.todayUsedPoints), false))
+        stats.addView(statBox("积分余额", teleagentBalanceText(live.pointsBalance), false))
+        card.addView(stats)
+
+        if (live.error.isNotBlank()) {
+            card.addView(TextView(this).apply {
+                text = "状态异常：${live.error}"
+                textSize = 10f
+                setTextColor(cOff)
+                layoutParams = LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = dp(4) }
+            })
+        }
+
+        val actions = row()
+        (actions.layoutParams as LinearLayout.LayoutParams).topMargin = dp(10)
+        val canClaim = live.claimedToday != true
+        actions.addView(Button(this).apply {
+            text = if (live.claimedToday == true) "已领" else "领取今日积分"
+            isAllCaps = false
+            textSize = 12f
+            isEnabled = canClaim
+            setTextColor(if (canClaim) Color.WHITE else cSub)
+            background = rounded(if (canClaim) cBlue else cLine, 8)
+            layoutParams = LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f)
+            setOnClickListener { runTeleagentClaim(account) }
+        })
+        actions.addView(smallButton("刷新状态") { refreshTeleagentAsync(force = true, single = account) })
+        // 官网福利社页面签到：直调接口失败时的兜底（官网页面自带完整签到流程）
+        actions.addView(smallButton("官网签到") { startTeleagentWelfare(account) })
+        card.addView(actions)
+        return card
+    }
+
+    /** 打开电信福利社页完成签到（与 App 内 WebView 共用官网登录会话）。 */
+    private fun startTeleagentWelfare(account: TeleagentAccount) {
+        teleagentWelfareTargetId = account.id
+        startActivityForResult(
+            Intent(this, TeleagentWelfareActivity::class.java),
+            REQUEST_TELEAGENT_WELFARE
+        )
+    }
+
+    private fun teleagentBalanceText(value: Double): String {
+        if (value < 0) return "—"
+        return if (value % 1.0 == 0.0) value.toLong().toString()
+        else String.format(Locale.getDefault(), "%.2f", value)
+    }
+
+    /**
+     * 「今日已领」：今日签到实际拿到的积分。
+     *
+     * 数据源与口径：
+     *   - v2 签到状态接口 daily_task.daily_claimable_points 是**今日可领**额度；
+     *     当 claimed_today=true 时，这个值就是今日已到账的积分数。
+     *   - 今日已领但取不到数值时显示「已领」（状态确证，只是没有数值）。
+     *   - 未取到 → 「—」，不伪装成 0。
+     */
+    private fun teleagentTodayClaimedText(live: TeleagentClient.TeleagentState): String {
+        val claimed = live.claimedToday
+        if (claimed == null) return "—"
+        if (!claimed) return "未领"
+        if (live.dailyClaimable >= 0) return "${live.dailyClaimable}"
+        return "已领"
+    }
+
+    /** 「今日消耗」：来自 usage/stats/overview 的 summary.pointsUsed；未取到显示「—」。 */
+    private fun teleagentUsedText(value: Double): String {
+        if (value < 0) return "—"
+        return if (value % 1.0 == 0.0) value.toLong().toString()
+        else String.format(Locale.getDefault(), "%.2f", value)
+    }
+
+    /** TeleAgent 登录：WebView 官网登录页，成功后 X-Token 回传并加密保存。 */
+    private fun showTeleagentLogin() {
+        startActivityForResult(
+            Intent(this, TeleagentLoginActivity::class.java),
+            REQUEST_TELEAGENT_LOGIN
+        )
+    }
+
+    private fun runTeleagentClaim(account: TeleagentAccount) {
+        toast("领取中…")
+        Thread {
+            try {
+                // 优先用官网 v3 活动下发的领取路径（官网自己就是这么点的），
+                // 没有下发时客户端回落到 checkTask?type=daily_login。
+                val claimUrl = teleagentStates[account.id]?.claimUrl.orEmpty()
+                when (val result = TeleagentClient.claimDaily(account.token, claimUrl)) {
+                    is TeleagentClient.ClaimResult.Success -> {
+                        addLog("TeleAgent 签到 ${account.alias}: 成功（${result.days} 天，累计 ${result.points} 积分）")
+                        runOnUiThread { toast("领取成功：+今日积分") }
+                    }
+                    is TeleagentClient.ClaimResult.Failed -> {
+                        addLog("TeleAgent 签到 ${account.alias}: 失败 - ${result.reason}")
+                        runOnUiThread { toast("领取失败：${result.reason}") }
+                    }
+                }
+                teleagentStates[account.id] = TeleagentClient.fetchState(account.token)
+            } catch (e: Exception) {
+                addLog("TeleAgent 签到 ${account.alias} 异常：${e.message}")
+                runOnUiThread { toast("领取异常：${e.message ?: "未知错误"}") }
+            } finally {
+                runOnUiThread { refreshAll() }
+            }
+        }.start()
+    }
+
+    /** 拉取 TeleAgent 账号签到状态。force=true 跳过节流；single 只刷单个账号。 */
+    private fun refreshTeleagentAsync(force: Boolean = false, single: TeleagentAccount? = null) {
+        val targets = if (single != null) {
+            listOfNotNull(teleagentAccounts.firstOrNull { it.id == single.id })
+        } else {
+            teleagentAccounts.filter {
+                force || System.currentTimeMillis() - (teleagentStates[it.id]?.updatedAt ?: 0L) >= 30000L
+            }
+        }
+        if (targets.isEmpty()) return
+        addLog("${if (force) "手动" else "自动"}刷新 TeleAgent ${targets.size} 个账号")
+        val doneLock = Any()
+        var remaining = targets.size
+        val done = {
+            synchronized(doneLock) {
+                remaining -= 1
+                if (remaining <= 0) runOnUiThread { safeUi("TeleAgent 刷新结果") { refreshAll() } }
+            }
+        }
+        targets.forEach { account ->
+            Thread {
+                try {
+                    val state = TeleagentClient.fetchState(account.token)
+                    teleagentStates[account.id] = state.copy(updatedAt = System.currentTimeMillis())
+                    val statusText = when (state.claimedToday) {
+                        true -> "今日已领"
+                        false -> "今日未领"
+                        else -> "未取到"
+                    }
+                    addLog("TeleAgent 状态 ${account.alias}: $statusText" +
+                        (if (state.error.isNotBlank()) "（${state.error}）" else ""))
+                } catch (e: Exception) {
+                    appendCrash("TeleAgent 状态-${account.alias}", e)
+                    addLog("TeleAgent 状态 ${account.alias} 失败：${e.message}")
+                    teleagentStates[account.id] = TeleagentClient.TeleagentState.UNKNOWN
+                } finally {
+                    done()
+                }
+            }.start()
+        }
+    }
+
+    private fun persistTeleagent() {
+        store.saveTeleagent(teleagentAccounts)
     }
 
     // ---------- 小工具 ----------
@@ -1228,4 +2180,11 @@ class MainActivity : Activity() {
     }
 
     private fun dp(value: Int): Int = (value * resources.displayMetrics.density).toInt()
+
+    companion object {
+        private const val REQUEST_DOUBAO_LOGIN = 1001
+        private const val REQUEST_TELEAGENT_LOGIN = 1002
+        private const val REQUEST_TELEAGENT_WELFARE = 1004
+        private const val REQUEST_WB_LOGIN = 1005
+    }
 }
